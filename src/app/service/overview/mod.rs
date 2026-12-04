@@ -16,6 +16,8 @@
 
 mod thumbnail;
 
+pub use thumbnail::{OVERVIEW_ICON_GAP, OVERVIEW_ICON_SIZE};
+
 use anyhow::Context;
 use iced::Task;
 

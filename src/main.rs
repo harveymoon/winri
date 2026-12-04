@@ -92,8 +92,11 @@ fn main() {
     let default_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
         log::error!("Winri panicked: {info}");
-        bug_report::display_and_exit(info);
+        // Restore first: the bug-report box is modal and can sit unseen
+        // behind other windows; until it's dismissed every parked tile
+        // would otherwise stay off-screen.
         system::restore_windows();
+        bug_report::display_and_exit(info);
         default_hook(info);
         std::process::exit(1);
     }));
@@ -129,6 +132,7 @@ fn main() {
     .run()
     {
         log::error!("Winri exited with error: {e}");
+        system::restore_windows();
         bug_report::display_and_exit(anyhow!(e));
     }
 

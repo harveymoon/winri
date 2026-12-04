@@ -54,6 +54,22 @@ const SLOW_PROCESS_FRAME_THROTTLE: &[(&str, u32)] = &[
     ("explorer.exe", 3),
 ];
 
+/// Park coordinates for windows that are completely outside the tiling
+/// monitor. Chosen to be:
+///   - Well outside any realistic virtual-screen layout (≥ 25k px
+///     comfortably exceeds 4× 8K monitors side-by-side),
+///   - **Inside `i16::MAX` (32767)** because Chromium-based apps
+///     (Chrome, Discord, VS Code, Electron, etc.) clamp `SetWindowPos`
+///     coordinates to signed-16-bit via `WM_WINDOWPOSCHANGING` — even
+///     when we set `SWP_NOSENDCHANGING` the app's internal hooks
+///     still rebound the move. A park value > 32767 silently lands
+///     the window at (32767, 32767) while our `last_layout` cache
+///     records the intended (100000, 100000); the window is then
+///     stranded because the cache reports "no change needed" on
+///     every subsequent layout pass.
+const PARK_X: f32 = 25_000.0;
+const PARK_Y: f32 = 25_000.0;
+
 fn frame_throttle_for(process_name: &str) -> u32 {
     for (name, throttle) in SLOW_PROCESS_FRAME_THROTTLE {
         if process_name.eq_ignore_ascii_case(name) {
@@ -164,6 +180,10 @@ pub struct WindowItem {
     /// Width the tile had immediately before the window went iconic.
     /// Cleared as soon as it's been re-applied on restore.
     pre_minimize_width: Option<f32>,
+    /// Width the tile had before the caption maximize button grew it to
+    /// full screen width. `Some` means the next maximize click toggles
+    /// back to this width instead of growing again.
+    pre_maximize_width: Option<f32>,
     /// Per-scroll-animation frame throttle, resolved once at
     /// construction from `frame_throttle_for(process_name)`. Default 1
     /// means "emit every frame"; values >1 cause the layout pass to
@@ -191,6 +211,7 @@ impl WindowItem {
             skip_clipping,
             was_iconic_last_tick: false,
             pre_minimize_width: None,
+            pre_maximize_width: None,
             scroll_frame_throttle,
         }
     }
@@ -201,6 +222,12 @@ impl WindowItem {
 
     fn requested_width(&mut self) -> Option<f32> {
         self.requested_width.take()
+    }
+
+    /// Whether the last layout pass parked this window at `PARK_X/Y`.
+    fn is_parked(&self) -> bool {
+        self.last_layout
+            .is_some_and(|(px, _, _, _)| (px - PARK_X).abs() < 1.0)
     }
 }
 
@@ -273,6 +300,12 @@ pub struct ScrollTiler {
     was_animating_last_layout: bool,
     /// Diagnostic counter; see `ScrollProfile`.
     scroll_profile: ScrollProfile,
+    /// Window whose *next* focus change should NOT auto-scroll the viewport.
+    /// Set by `POST /focus/{id}?scroll=false` (see
+    /// [`suppress_focus_scroll_for`]). Consumed by `sync` the moment that
+    /// window becomes focused, and cleared if some other window is focused
+    /// first so a stale entry can't swallow a later legitimate adjust.
+    suppress_focus_scroll_for: Option<Window>,
 }
 
 impl ScrollTiler {
@@ -303,6 +336,24 @@ impl ScrollTiler {
     /// pre-throttle behaviour.
     pub fn set_throttle_slow_apps(&mut self, enabled: bool) {
         self.throttle_slow_apps = enabled;
+    }
+
+    /// Adopt a new tiling-screen size (resolution change, e.g. a remote
+    /// desktop session switching the display mode). Forces the next layout
+    /// pass to re-issue every move and clip against the new bounds.
+    pub fn set_screen_size(&mut self, screen_size: Size) {
+        if self.screen_size == screen_size {
+            return;
+        }
+        info!(
+            "Screen size changed: {}x{} -> {}x{}",
+            self.screen_size.width(),
+            self.screen_size.height(),
+            screen_size.width(),
+            screen_size.height(),
+        );
+        self.screen_size = screen_size;
+        self.invalidate_last_layouts();
     }
 
     /// Whether any smoothing animation is currently in progress —
@@ -336,6 +387,19 @@ impl ScrollTiler {
 
     fn mark_motion(&mut self) {
         self.last_motion = Some(Instant::now());
+    }
+
+    /// Ask `sync` to skip its usual "bring the newly-focused window fully into
+    /// view" nudge for the next focus change, if that change lands on `window`.
+    ///
+    /// Focusing a tile normally makes the strip scroll (see `ajust_scroll` in
+    /// `sync`), which is right for Win+←/→ or an overview jump — the target is
+    /// usually off-screen. It's wrong when the caller has already scrolled the
+    /// strip to exactly where it wants it and only needs the window *selected*:
+    /// the nudge then shows up as an unasked-for jump right after the user
+    /// stopped scrolling.
+    pub fn suppress_focus_scroll_for(&mut self, window: Window) {
+        self.suppress_focus_scroll_for = Some(window);
     }
 
     /// Scroll the strip so the focused window is horizontally centered in
@@ -831,6 +895,47 @@ impl ScrollTiler {
             item.was_iconic_last_tick = now_iconic;
         }
 
+        // Caption maximize button. A real maximize would cover the whole
+        // monitor and fight every layout pass (the window "jumps" back to
+        // its tile rect on the next tick), so translate it into the tiler's
+        // own fullscreen instead: un-maximize, grow the tile to full width
+        // and scroll it into view. Clicking maximize again on a tile that's
+        // still at full width toggles back to the width it had before.
+        let max_w = self.max_screen_width();
+        let mut to_center: Vec<(u64, f32)> = Vec::new();
+        for item in &mut self.windows {
+            if item.inner.is_iconic()
+                || item.inner.is_cloaked().unwrap_or(false)
+                || !item.inner.is_maximized()
+            {
+                continue;
+            }
+            if let Err(e) = item.inner.unmaximize() {
+                warn!("Failed to un-maximize {:?}: {e:#}", item.inner.handle());
+                continue;
+            }
+            let at_full_width = (item.width - max_w).abs() < 2.0;
+            let target = match item.pre_maximize_width.take() {
+                Some(previous) if at_full_width => previous,
+                _ => {
+                    item.pre_maximize_width = Some(item.width);
+                    max_w
+                }
+            };
+            info!(
+                "Maximize on {:?}: tile width {:.0} -> {:.0}",
+                item.inner.handle(),
+                item.width,
+                target
+            );
+            item.requested_width = Some(target);
+            item.last_layout = None;
+            to_center.push((item.inner.handle().0 as u64, target));
+        }
+        for (hwnd_raw, width) in to_center {
+            self.center_window_at_width(hwnd_raw, width);
+        }
+
         // Drag-end detection. If the user was holding left mouse last
         // snapshot and isn't now, they just released. A tiled window
         // counts as "user-dragged" only if its actual on-screen position
@@ -1065,7 +1170,20 @@ impl ScrollTiler {
         // without expressing focus intent.
         let current_focus = self.focus_index();
         let focus_changed = current_focus != self.previously_focused_window_index;
-        if focus_changed {
+
+        // A `?scroll=false` focus request means "select this window, leave the
+        // strip alone". Consume the suppression only when the focus actually
+        // landed on that window; otherwise drop it, so a request whose target
+        // never got focused can't silently suppress a later, legitimate adjust.
+        let suppressed = focus_changed
+            && self.suppress_focus_scroll_for.take().is_some_and(|target| {
+                current_focus.is_some_and(|idx| self.windows[idx].inner == target)
+            });
+        if suppressed {
+            debug!("Focus changed with scroll suppressed; leaving viewport at {}", self.scroll_offset);
+        }
+
+        if focus_changed && !suppressed {
             let previous_scroll_offset = self.scroll_offset;
             // When the strip has been fundamentally repacked (e.g. user
             // just switched virtual desktops and a different subset of
@@ -1228,22 +1346,6 @@ impl ScrollTiler {
         let monitor_width = self.screen_size.width();
         let monitor_height = self.screen_size.height();
 
-        // Park coordinates for windows that are completely outside the
-        // tiling monitor. Chosen to be:
-        //   - Well outside any realistic virtual-screen layout (≥ 25k px
-        //     comfortably exceeds 4× 8K monitors side-by-side),
-        //   - **Inside `i16::MAX` (32767)** because Chromium-based apps
-        //     (Chrome, Discord, VS Code, Electron, etc.) clamp SetWindowPos
-        //     coordinates to signed-16-bit via WM_WINDOWPOSCHANGING — even
-        //     when we set SWP_NOSENDCHANGING the app's internal hooks
-        //     still rebound the move. A park value > 32767 silently lands
-        //     the window at (32767, 32767) while our `last_layout` cache
-        //     records the intended (100000, 100000); the window is then
-        //     stranded because the cache reports "no change needed" on
-        //     every subsequent layout pass.
-        const PARK_X: f32 = 25_000.0;
-        const PARK_Y: f32 = 25_000.0;
-
         // Per-frame decision for each window: what rect to move it to,
         // whether to apply a clip, and what clip rect. We compute these
         // first, then issue a *single* batched `BeginDeferWindowPos` to
@@ -1351,9 +1453,7 @@ impl ScrollTiler {
             // the parked-offscreen state, skipping the move leaves it
             // visually stuck at the edge for the rest of the throttle
             // cycle (User-reported "Explorer sticks at the edge").
-            let prev_was_parked = item
-                .last_layout
-                .is_some_and(|(px, _, _, _)| (px - PARK_X).abs() < 1.0);
+            let prev_was_parked = item.is_parked();
             let park_transition = prev_was_parked != d.fully_offscreen;
             if animating_now
                 && self.throttle_slow_apps
@@ -1563,6 +1663,14 @@ impl ScrollTiler {
                 // desktop_manager_bounds — never trust that as the tile
                 // width. The pre-minimize snapshot in handle_window_snapshot
                 // re-asserts the real intent on restore.
+                continue;
+            } else if window.is_parked() {
+                // Parked off every monitor, DWM reports the raw window
+                // rect as the frame bounds (no invisible-border inset), so
+                // the width reads ~14 px wider than it does on-screen.
+                // Trusting it lets a tile whose edge sits near the viewport
+                // edge oscillate forever: on-screen width says "parked",
+                // parked width says "on-screen", every snapshot tick.
                 continue;
             } else if let Ok(bounds) = window
                 .inner

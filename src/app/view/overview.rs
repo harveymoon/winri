@@ -13,7 +13,10 @@ use iced::{
 
 use crate::app::{
     self,
-    service::overview::{CLICK_DRAG_THRESHOLD_PX, ContextMenu, MonitorOverview, Thumbnail, ThumbnailRect},
+    service::overview::{
+        CLICK_DRAG_THRESHOLD_PX, ContextMenu, MonitorOverview, OVERVIEW_ICON_GAP,
+        OVERVIEW_ICON_SIZE, Thumbnail, ThumbnailRect,
+    },
 };
 
 const APP_NAME_FONT_SIZE: f32 = 18.0;
@@ -21,10 +24,6 @@ const TITLE_FONT_SIZE: f32 = 12.0;
 const LABEL_PAD_TOP_FROM_THUMBNAIL: f32 = 8.0;
 const APP_NAME_LINE_HEIGHT: f32 = 22.0;
 const TITLE_MAX_CHARS: usize = 90;
-/// Icon edge size next to the app-name label.
-const ICON_SIZE: f32 = 24.0;
-/// Gap between the icon and the start of the app-name text.
-const ICON_GAP: f32 = 6.0;
 
 const DROP_LINE_COLOR: Color = Color::from_rgb(0.30, 0.78, 1.0);
 const DROP_LINE_WIDTH_PX: f32 = 3.0;
@@ -226,27 +225,26 @@ fn draw_label(frame: &mut canvas::Frame, thumb: &Thumbnail) {
     #[allow(clippy::cast_possible_truncation)]
     let max_width = thumb.rect.width as f32;
 
-    // App icon (if available) to the left of the app name.
-    let (text_x_offset, app_name_max_width) = if let Some((_, _, handle)) = &thumb.icon {
+    // App icon (if available), centred above the thumbnail.
+    if let Some((_, _, handle)) = &thumb.icon {
+        #[allow(clippy::cast_possible_truncation)]
+        let top_y = thumb.rect.y as f32;
         frame.draw_image(
             Rectangle {
-                x: left_x,
-                y: below_y,
-                width: ICON_SIZE,
-                height: ICON_SIZE,
+                x: left_x + (max_width - OVERVIEW_ICON_SIZE) / 2.0,
+                y: top_y - OVERVIEW_ICON_GAP - OVERVIEW_ICON_SIZE,
+                width: OVERVIEW_ICON_SIZE,
+                height: OVERVIEW_ICON_SIZE,
             },
             CanvasImage::new(handle.clone()),
         );
-        (ICON_SIZE + ICON_GAP, (max_width - ICON_SIZE - ICON_GAP).max(0.0))
-    } else {
-        (0.0, max_width)
-    };
+    }
 
     // App name (large, top line).
     frame.fill_text(canvas::Text {
         content: thumb.app_name.clone(),
-        position: iced::Point::new(left_x + text_x_offset, below_y + 2.0),
-        max_width: app_name_max_width,
+        position: iced::Point::new(left_x, below_y + 2.0),
+        max_width,
         color: Color::WHITE,
         size: iced::Pixels(APP_NAME_FONT_SIZE),
         ..canvas::Text::default()

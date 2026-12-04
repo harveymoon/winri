@@ -91,7 +91,8 @@ fn handle_request(request: Request) -> anyhow::Result<()> {
         }
         (Method::Post, path) if path.starts_with("/focus/") => {
             let id_str = &path["/focus/".len()..];
-            handle_focus(request, id_str)
+            let scroll = query.as_deref().map_or(true, parse_scroll_param);
+            handle_focus(request, id_str, scroll)
         }
         (Method::Post, "/scroll") => handle_scroll(request),
         (Method::Post, path) if path.starts_with("/action/") => {
@@ -100,6 +101,19 @@ fn handle_request(request: Request) -> anyhow::Result<()> {
         }
         _ => respond_error(request, 404, "no such endpoint"),
     }
+}
+
+/// Parses `?scroll=false` (also `0`/`no`) from a query string. Anything else —
+/// absent, malformed, or an explicit true — means "scroll", which is the
+/// historical `POST /focus/{id}` behaviour.
+fn parse_scroll_param(query: &str) -> bool {
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else { continue };
+        if key == "scroll" {
+            return !matches!(value, "false" | "0" | "no");
+        }
+    }
+    true
 }
 
 /// Parses `?w=NNN` (also accepts `?width=NNN`) from a query string. Returns
@@ -313,12 +327,12 @@ fn handle_thumbnail(
     }
 }
 
-fn handle_focus(request: Request, id_str: &str) -> anyhow::Result<()> {
+fn handle_focus(request: Request, id_str: &str, scroll: bool) -> anyhow::Result<()> {
     let id: u64 = match id_str.parse() {
         Ok(v) => v,
         Err(_) => return respond_error(request, 400, "invalid window id"),
     };
-    dispatch_command(request, ApiCommand::Focus(id))
+    dispatch_command(request, ApiCommand::Focus { hwnd: id, scroll })
 }
 
 fn handle_scroll(mut request: Request) -> anyhow::Result<()> {

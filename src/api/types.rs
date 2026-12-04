@@ -52,9 +52,18 @@ pub enum NamedAction {
 /// through the iced message channel.
 #[derive(Debug, Clone)]
 pub enum ApiCommand {
-    /// Focus the window with the given HWND, scrolling the strip if
-    /// necessary (uses the normal focus path so all UX rules apply).
-    Focus(u64),
+    /// Focus the window with the given HWND.
+    ///
+    /// With `scroll: true` (the default, and what `POST /focus/{id}` sends)
+    /// this is the normal focus path: the tiler notices the focus change on
+    /// its next sync and nudges the strip until the window is fully visible.
+    ///
+    /// With `scroll: false` (`POST /focus/{id}?scroll=false`) the window is
+    /// focused but the strip is left exactly where it is. Use this when the
+    /// caller has *already* put the window where it wants it — e.g. a dial
+    /// that scrolls to a tile and then wants to select it without the
+    /// viewport jumping afterwards.
+    Focus { hwnd: u64, scroll: bool },
     /// Apply an absolute scroll offset. `animate_ms == 0` snaps; positive
     /// values run a time-based scroll animation that supersedes any
     /// in-flight one.

@@ -46,6 +46,11 @@ pub struct WindowData {
     pub height: f32,
 }
 
+/// Edge size of the app icon drawn above each overview thumbnail.
+pub const OVERVIEW_ICON_SIZE: f32 = 48.0;
+/// Gap between the icon's bottom edge and the thumbnail's top edge.
+pub const OVERVIEW_ICON_GAP: f32 = 10.0;
+
 pub struct ThumbnailLayout {
     pub rect: ThumbnailRect,
 }
@@ -92,7 +97,9 @@ pub fn compute_grid_layout(
     #[allow(clippy::cast_precision_loss)]
     let cell_h = ((mh - padding) / (rows as f32)) - padding;
     let thumb_w = cell_w.max(10.0);
-    let thumb_h = (cell_h - LABEL_RESERVE).max(10.0);
+    /// Space reserved above each thumbnail for the app icon.
+    const ICON_RESERVE: f32 = OVERVIEW_ICON_SIZE + OVERVIEW_ICON_GAP;
+    let thumb_h = (cell_h - LABEL_RESERVE - ICON_RESERVE).max(10.0);
 
     let mut layouts = Vec::with_capacity(n);
     for (i, window) in windows.iter().enumerate() {
@@ -101,7 +108,7 @@ pub fn compute_grid_layout(
         #[allow(clippy::cast_precision_loss)]
         let row = (i / cols) as f32;
         let cell_x = padding + col * (cell_w + padding);
-        let cell_y = padding + row * (cell_h + padding);
+        let cell_y = padding + row * (cell_h + padding) + ICON_RESERVE;
 
         // Preserve the source-window aspect ratio: fit the thumbnail inside
         // (thumb_w × thumb_h) and centre it within the cell. Without this,

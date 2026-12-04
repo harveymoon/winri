@@ -35,6 +35,8 @@ pub struct State {
     pub mode: Mode,
     pub configuration: model::Configuration,
     overlay_window_id: iced::window::Id,
+    /// Size the overlay window was last created / resized to.
+    overlay_size: Size,
     settings_window_id: Option<iced::window::Id>,
     settings_form: settings::SettingsForm,
     /// True from launch until the first successful tiler update completes.
@@ -139,7 +141,25 @@ fn create_overlay_window(screen_size: Size) -> (iced::window::Id, Task<Message>)
         ..Default::default()
     });
 
-    (id, task.then(iced::window::enable_mouse_passthrough))
+    (
+        id,
+        task.then(|id| {
+            Task::batch([
+                iced::window::enable_mouse_passthrough(id),
+                hide_from_taskbar(id),
+            ])
+        }),
+    )
+}
+
+/// See [`window::Window::hide_from_taskbar`].
+pub fn hide_from_taskbar(id: iced::window::Id) -> Task<Message> {
+    iced::window::raw_id::<Message>(id).then(|raw| {
+        if let Err(e) = window::Window::from_safe_hwnd(raw).and_then(window::Window::hide_from_taskbar) {
+            log::warn!("Could not hide winri window from the taskbar: {e:#}");
+        }
+        Task::none()
+    })
 }
 
 fn create_settings_window() -> (iced::window::Id, Task<Message>) {
@@ -186,6 +206,7 @@ impl State {
                     },
                 },
                 overlay_window_id,
+                overlay_size: screen_size,
                 settings_window_id: None,
                 settings_form: settings::SettingsForm::default(),
                 pending_initial_consolidation: true,
@@ -321,11 +342,17 @@ impl State {
         use crate::api::ApiCommand;
 
         match command {
-            ApiCommand::Focus(hwnd_raw) => {
-                if let Ok(window) = window::Window::from_safe_hwnd(hwnd_raw)
-                    && let Err(e) = window.focus()
-                {
-                    log::warn!("API Focus({hwnd_raw}) failed: {e:#}");
+            ApiCommand::Focus { hwnd: hwnd_raw, scroll } => {
+                if let Ok(window) = window::Window::from_safe_hwnd(hwnd_raw) {
+                    // Register the suppression BEFORE focusing, so it's in
+                    // place no matter how soon the next tiler sync observes
+                    // the new foreground window.
+                    if !scroll {
+                        self.tiler.suppress_focus_scroll_for(window);
+                    }
+                    if let Err(e) = window.focus() {
+                        log::warn!("API Focus({hwnd_raw}) failed: {e:#}");
+                    }
                 }
                 Task::none()
             }
@@ -436,8 +463,17 @@ fn named_action_to_action(named: crate::api::NamedAction) -> action::Action {
 }
 
 impl State {
-    pub fn title(_: &Self, _window_id: iced::window::Id) -> String {
-        window::filter::WINRI_IGNORED_WINDOW_TITLE_SUBSTRING.into()
+    pub fn title(&self, window_id: iced::window::Id) -> String {
+        // winri's own windows are kept out of the tiler by process id (see
+        // `filter::should_be_tiled`), so titles can be human-readable —
+        // they show up in Task Manager and, for settings, the taskbar.
+        if self.settings_window_id == Some(window_id) {
+            "winri settings".into()
+        } else if window_id == self.overlay_window_id {
+            "winri overlay".into()
+        } else {
+            "winri overview".into()
+        }
     }
 
     pub fn handle_app_message(&mut self, message: Message) -> Task<Message> {
@@ -596,6 +632,24 @@ impl State {
                     .context("global window event")
                     .handle_faillible_process()
                     .discard();
+                // The overlay (focus border) is created at the startup
+                // screen size; follow resolution changes (Parsec connect /
+                // disconnect) so the border isn't clipped or misplaced.
+                let screen = self.tiler.screen_size();
+                if screen != self.overlay_size {
+                    log::info!(
+                        "Resizing overlay {}x{} -> {}x{}",
+                        self.overlay_size.width(),
+                        self.overlay_size.height(),
+                        screen.width(),
+                        screen.height()
+                    );
+                    self.overlay_size = screen;
+                    return Task::batch([
+                        iced::window::move_to(self.overlay_window_id, iced::Point::ORIGIN),
+                        iced::window::resize(self.overlay_window_id, screen.into()),
+                    ]);
+                }
             }
             GlobalMessage::HorizontalScroll { delta_px } => {
                 // Only meaningful in Tiler mode; the overview window doesn't

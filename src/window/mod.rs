@@ -18,9 +18,9 @@ use windows::{
             EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
             GetClientRect, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
             GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-            MoveWindow, PostMessageW, SW_RESTORE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
-            ShowWindow, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_CLOSE, WS_DLGFRAME, WS_EX_TOOLWINDOW,
-            WS_POPUP,
+            PostMessageW, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
+            SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_CLOSE, WS_DLGFRAME, WS_EX_TOOLWINDOW,
+            WS_MAXIMIZEBOX, WS_POPUP, WS_THICKFRAME,
         },
     },
     core::BOOL,
@@ -269,6 +269,23 @@ impl Window {
         unsafe { IsIconic(self.handle()) }.as_bool()
     }
 
+    /// `true` if the window is maximized (caption maximize button,
+    /// double-clicking the title bar, Win+Up handled by the app itself).
+    pub fn is_maximized(self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+        unsafe { IsZoomed(self.handle()) }.as_bool()
+    }
+
+    /// Take the window out of the maximized state so the tiler can size
+    /// it again. Uses the async variant so a hung app can't stall the
+    /// tiler thread; the follow-up layout pass re-issues our rect anyway.
+    pub fn unmaximize(self) -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync;
+        ensure_valid!(self);
+        let _ = wincall_into_result!(ShowWindowAsync(self.handle(), SW_RESTORE))?;
+        Ok(())
+    }
+
     /// `true` if Windows has flagged this window as "not responding" —
     /// it stopped pumping messages long enough for DWM to ghost it
     /// (~5 s). Cheap lookup of an internal flag; does **not** send a
@@ -404,7 +421,14 @@ impl Window {
         #[allow(clippy::cast_sign_loss, reason = "WINDOW_STYLE is u32")]
         let style = WINDOW_STYLE(style as u32);
 
-        Ok(style.contains(WS_POPUP) && style.contains(WS_DLGFRAME))
+        // Frameworks that draw their own title bar (Qt 6.10+, e.g.
+        // qBittorrent 5.2) create their *main* window as WS_POPUP |
+        // WS_CAPTION, which also matches the classic dialog signature.
+        // A resizable window with a maximize box is meant to be a main
+        // window, not a dialog.
+        let is_main_window_frame = style.contains(WS_THICKFRAME) && style.contains(WS_MAXIMIZEBOX);
+
+        Ok(style.contains(WS_POPUP) && style.contains(WS_DLGFRAME) && !is_main_window_frame)
     }
 
     /// `true` if the window has the `WS_EX_TOOLWINDOW` extended style.
@@ -419,6 +443,27 @@ impl Window {
         #[allow(clippy::cast_sign_loss, reason = "WINDOW_EX_STYLE is u32")]
         let exstyle = exstyle as u32;
         Ok(exstyle & WS_EX_TOOLWINDOW.0 != 0)
+    }
+
+    /// Mark one of winri's own windows as a tool window so it never shows
+    /// in the taskbar or Alt-Tab. winit's `skip_taskbar` only removes the
+    /// taskbar button once (`ITaskbarList::DeleteTab`); Explorer adds it
+    /// back after it restarts or a remote session (Parsec) reconnects,
+    /// which left a grey "[Winri Ignore Window]" button on the taskbar.
+    /// The style bit survives both.
+    pub fn hide_from_taskbar(self) -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowLongW, WS_EX_APPWINDOW};
+        ensure_valid!(self);
+        #[allow(clippy::cast_sign_loss, reason = "WINDOW_EX_STYLE is u32")]
+        let exstyle = self.get_window_long(GWL_EXSTYLE)? as u32;
+        let new = (exstyle | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
+        if new != exstyle {
+            #[allow(clippy::cast_possible_wrap, reason = "bit pattern round-trip")]
+            unsafe {
+                SetWindowLongW(self.handle(), GWL_EXSTYLE, new as i32)
+            };
+        }
+        Ok(())
     }
 
     /// `true` if this window belongs to a Chromium-based process
@@ -584,14 +629,19 @@ impl Window {
         let w = size.width() + right + left;
         let h = size.height() + bottom + top;
 
-        let _ = wincall_into_result!(ShowWindow(self.handle(), SW_RESTORE))?;
-        wincall_result!(MoveWindow(
+        // Async variants only: `ShowWindow` / `MoveWindow` on another
+        // thread's window wait for that thread to process the message, so
+        // one hung app would freeze winri (exit cascade, overview "move to
+        // monitor") until it recovered — usually never, for a crashed app.
+        let _ = unsafe { ShowWindowAsync(self.handle(), SW_RESTORE) };
+        wincall_result!(SetWindowPos(
             self.handle(),
+            None,
             x as i32,
             y as i32,
             w as i32,
             h as i32,
-            true
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
         ))?;
         Ok(())
     }
@@ -757,6 +807,11 @@ impl Window {
                 SetWindowPos,
             },
         };
+        // `SetWindowRgn` and `RedrawWindow(RDW_UPDATENOW)` are synchronous
+        // with the target's UI thread; don't let a hung app freeze us.
+        if self.is_hung() || !self.is_responsive(SETWINDOWRGN_PROBE_MS) {
+            anyhow::bail!("window {:?} is not responding", self.handle());
+        }
         let _ = unsafe { SetWindowRgn(self.handle(), None, true) };
         let _ = unsafe {
             SetWindowPos(
@@ -826,7 +881,11 @@ impl Window {
             0,
             0,
             0,
-            SWP_NOSIZE
+            // Async: the overview parks every tile through here, and a
+            // synchronous move on a hung app froze the whole of winri on
+            // overview open (seen in the Nov 2026 logs: "target window is
+            // hung" followed by OpenOverview and nothing else).
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
         ))?;
         Ok(())
     }
@@ -876,8 +935,14 @@ impl Window {
             return Ok(());
         }
 
+        // A hung app can't take focus anyway, and `SetForegroundWindow`
+        // on it can stall; bail before touching it.
+        if self.is_hung() {
+            anyhow::bail!("window {:?} is not responding", self.handle());
+        }
+
         if wincall_into_result!(IsIconic(self.handle()))?.as_bool() {
-            let _ = wincall_into_result!(ShowWindow(self.handle(), SW_RESTORE))?;
+            let _ = unsafe { ShowWindowAsync(self.handle(), SW_RESTORE) };
             thread::sleep(Duration::from_millis(500));
         }
 

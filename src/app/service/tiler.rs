@@ -72,6 +72,13 @@ impl app::State {
 
         let tiling_hmonitor = self.tiling_hmonitor();
 
+        // The screen size is otherwise captured once at startup; a
+        // resolution change (remote desktop connect/disconnect) would leave
+        // the tiler laying out and clipping against the old dimensions.
+        if let Ok(screen_size) = crate::system::screen_size() {
+            self.tiler.set_screen_size(screen_size);
+        }
+
         let windows_snapshot =
             opened_windows().context("Window enumeration for tiler update")?;
 

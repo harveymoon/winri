@@ -11,8 +11,8 @@ use windows::Win32::{
         GetDIBits, GetObjectW, HGDIOBJ, ReleaseDC,
     },
     UI::WindowsAndMessaging::{
-        GCLP_HICON, GCLP_HICONSM, GET_CLASS_LONG_INDEX, GetClassLongPtrW, GetIconInfo, HICON,
-        ICONINFO, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, LR_SHARED, LoadImageW,
+        DestroyIcon, GCLP_HICON, GCLP_HICONSM, GET_CLASS_LONG_INDEX, GetClassLongPtrW,
+        GetIconInfo, HICON, ICONINFO, IMAGE_ICON, LR_LOADFROMFILE, LoadImageW,
         SMTO_ABORTIFHUNG, SendMessageTimeoutW,
     },
 };
@@ -37,7 +37,9 @@ const ICON_RESPONSE_TIMEOUT_MS: u32 = 80;
 fn fetch_hicon(hwnd_raw: u64) -> Option<HICON> {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
-        for icon_type in [ICON_SMALL2, ICON_SMALL, ICON_BIG] {
+        // Big first: the overview draws icons at 48 px, and the small
+        // (16 px) variants look blurry scaled up that far.
+        for icon_type in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
             let mut result: usize = 0;
             let lresult = SendMessageTimeoutW(
                 hwnd,
@@ -52,7 +54,7 @@ fn fetch_hicon(hwnd_raw: u64) -> Option<HICON> {
                 return Some(HICON(result as *mut c_void));
             }
         }
-        for nindex in [GCLP_HICONSM, GCLP_HICON] {
+        for nindex in [GCLP_HICON, GCLP_HICONSM] {
             let v = GetClassLongPtrW(hwnd, GET_CLASS_LONG_INDEX(nindex.0));
             if v != 0 {
                 return Some(HICON(v as *mut c_void));
@@ -176,9 +178,11 @@ pub fn load_icon_rgba_from_path(path: &str) -> Option<(u32, u32, Vec<u8>)> {
             None,
             pcwstr,
             IMAGE_ICON,
-            0,
-            0,
-            LR_LOADFROMFILE | LR_DEFAULTSIZE | LR_SHARED,
+            // Pick the 64 px frame from the .ico (or the closest one) so
+            // the 48 px overview icon is downscaled, not upscaled.
+            64,
+            64,
+            LR_LOADFROMFILE,
         )
     }
     .ok()?;
@@ -186,5 +190,8 @@ pub fn load_icon_rgba_from_path(path: &str) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let hicon = HICON(handle.0);
-    hicon_to_rgba(hicon)
+    let rgba = hicon_to_rgba(hicon);
+    // Not LR_SHARED, so the icon is ours to free.
+    let _ = unsafe { DestroyIcon(hicon) };
+    rgba
 }
